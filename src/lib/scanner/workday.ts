@@ -1,6 +1,7 @@
+import { fetchCrustdataWorkday } from "./crustdata";
 import { matchesKeywords } from "./keywords";
 import { parseGreenhouseLocation } from "./location";
-import type { Company, ScannedJob } from "@/types";
+import type { Company, PartialFetch, ScannedJob } from "@/types";
 
 const PAGE_SIZE = 20;
 
@@ -62,48 +63,67 @@ function reqId(job: WDListing): string {
   return (Array.isArray(f) ? f[0] : f) ?? "";
 }
 
+// Returns null only when the posting is gone (404/410). Any other error throws, so runScan records the
+// company as failed and leaves its jobs active instead of reading a partial result as jobs closing.
 async function fetchDetail(detailBase: string, externalPath: string): Promise<WDDetail | null> {
   const path = externalPath.startsWith("/") ? externalPath.slice(1) : externalPath;
+  const res = await fetch(`${detailBase}/${path}`, {
+    headers: { "User-Agent": "Mozilla/5.0", "Accept": "application/json" },
+  });
+  if (res.status === 404 || res.status === 410) return null;
+  if (!res.ok) throw new Error(`HTTP ${res.status} on job detail ${path}${challengeNote(res)}`);
+  return await res.json() as WDDetail;
+}
+
+function challengeNote(res: Response): string {
+  return res.headers.get("cf-mitigated") ? " (Cloudflare challenge)" : "";
+}
+
+// Workday sometimes blocks direct requests (Cloudflare challenge). Boards with a crustdataDomain then fall back to
+// Crustdata's copy, which can lag or miss postings, so it's returned as a partial result: runScan adds and updates
+// its jobs but doesn't mark the board's other jobs closed.
+export async function fetchWorkday(company: Company): Promise<ScannedJob[] | PartialFetch> {
   try {
-    const res = await fetch(`${detailBase}/${path}`, {
-      headers: { "User-Agent": "Mozilla/5.0", "Accept": "application/json" },
-    });
-    if (!res.ok) return null;
-    return await res.json() as WDDetail;
-  } catch {
-    return null;
+    return await fetchWorkdayDirect(company);
+  } catch (err) {
+    if (!company.crustdataDomain || !process.env.CRUSTDATA_API_KEY) throw err;
+    const reason = err instanceof Error ? err.message : String(err);
+    try {
+      const jobs = await fetchCrustdataWorkday(company);
+      return { jobs, partial: `${reason}; used Crustdata fallback (${jobs.length} jobs, closings skipped)` };
+    } catch (fallbackErr) {
+      const why = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+      throw new Error(`${reason}; Crustdata fallback failed: ${why}`);
+    }
   }
 }
 
-export async function fetchWorkday(company: Company): Promise<ScannedJob[]> {
+async function fetchWorkdayDirect(company: Company): Promise<ScannedJob[]> {
   const tenant = company.slug;
   const instance = company.wdInstance ?? "wd1";
   const board = company.wdBoard ?? company.slug;
   const listBase = `https://${tenant}.${instance}.myworkdayjobs.com/wday/cxs/${tenant}/${board}/jobs`;
   const detailBase = `https://${tenant}.${instance}.myworkdayjobs.com/wday/cxs/${tenant}/${board}`;
 
-  // Paginate through all job listings
+  // Paginate through all job listings. A failed page throws (see fetchDetail) rather than ending the
+  // loop early, which would return a partial list and mark the missing jobs inactive.
   const allListings: WDListing[] = [];
   let offset = 0;
   let total = Infinity;
 
   while (offset < total) {
-    try {
-      const res = await fetch(listBase, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" },
-        body: JSON.stringify({ appliedFacets: {}, limit: PAGE_SIZE, offset, searchText: "" }),
-      });
-      if (!res.ok) break;
-      const data = await res.json() as WDListResponse;
-      // Workday only returns total on the first page
-      if (offset === 0) total = data.total ?? 0;
-      if (!data.jobPostings?.length) break;
-      allListings.push(...data.jobPostings);
-      offset += PAGE_SIZE;
-    } catch {
-      break;
-    }
+    const res = await fetch(listBase, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": "Mozilla/5.0" },
+      body: JSON.stringify({ appliedFacets: {}, limit: PAGE_SIZE, offset, searchText: "" }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} on job list (offset ${offset})${challengeNote(res)}`);
+    const data = await res.json() as WDListResponse;
+    // Workday only returns total on the first page
+    if (offset === 0) total = data.total ?? 0;
+    if (!data.jobPostings?.length) break;
+    allListings.push(...data.jobPostings);
+    offset += PAGE_SIZE;
   }
 
   const jobs: ScannedJob[] = [];

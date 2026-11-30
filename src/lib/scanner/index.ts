@@ -14,7 +14,7 @@ import { fetchAdobe } from "./adobe";
 import { fetchTikTok } from "./tiktok";
 import { COMPANIES } from "./companies";
 import { companyKey, recordDailyStats, type DailySummary } from "./daily";
-import type { Company, ScannedJob, Source } from "@/types";
+import type { Company, PartialFetch, ScannedJob, Source } from "@/types";
 import type { PrismaClient } from "@/generated/prisma";
 
 export interface ScanResult {
@@ -23,11 +23,12 @@ export interface ScanResult {
   totalJobs: number;
   isBaseline: boolean;
   failures: string[];
+  partials: string[]; // fetches that used a fallback source; their boards' missing jobs weren't closed
   daily: DailySummary[];
   error?: string;
 }
 
-const FETCHERS: Record<Source, (company: Company) => Promise<ScannedJob[]>> = {
+const FETCHERS: Record<Source, (company: Company) => Promise<ScannedJob[] | PartialFetch>> = {
   greenhouse: fetchGreenhouse,
   ashby: fetchAshby,
   smartrecruiters: fetchSmartRecruiters,
@@ -48,13 +49,26 @@ export async function runScan(db: PrismaClient): Promise<ScanResult> {
   const allJobs: ScannedJob[] = [];
   const failures: string[] = [];
   const failedKeys = new Set<string>();
+  const partials: string[] = [];
+  const partialKeys = new Set<string>();
+  const partialIds = new Set<string>();
 
   // Fetch all companies concurrently. A fetcher that throws is recorded as failed, and its
-  // existing jobs are left alone rather than marked inactive.
+  // existing jobs are left alone rather than marked inactive. A partial result (fallback source)
+  // adds and updates jobs, but its board's missing jobs are also left alone.
   await Promise.all(
     COMPANIES.map(async (company) => {
       try {
-        allJobs.push(...(await FETCHERS[company.source](company)));
+        const result = await FETCHERS[company.source](company);
+        if (Array.isArray(result)) {
+          allJobs.push(...result);
+        } else {
+          allJobs.push(...result.jobs);
+          for (const j of result.jobs) partialIds.add(j.id);
+          partialKeys.add(companyKey(company));
+          partials.push(`${company.source}/${company.slug} (${company.category}): ${result.partial}`);
+          console.warn(`[scan] ${company.source}/${company.slug} (${company.category}) partial: ${result.partial}`);
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         failedKeys.add(companyKey(company));
@@ -76,6 +90,18 @@ export async function runScan(db: PrismaClient): Promise<ScanResult> {
   const existingMap = new Map(existingRows.map((j) => [j.id, j]));
   const existingIds = new Set(existingMap.keys());
 
+  // A fallback (partial) source can lag behind the board: it may still list a job that has closed, or
+  // describe a known job's location differently (one office instead of "Multiple US Locations").
+  // So a job it lists that's already closed here stays closed, and a known job keeps its stored
+  // location so that alone doesn't count as a change.
+  const scannedJobs = allJobs.filter((j) => {
+    const ex = partialIds.has(j.id) ? existingMap.get(j.id) : undefined;
+    if (!ex) return true;
+    if (!ex.isActive) return false;
+    j.location = ex.location;
+    return true;
+  });
+
   // Tracker boards (trackAll) are counted in the daily record, not in the S&O/CX new/total counts
   const trackedCompanies = COMPANIES.filter((c) => c.trackAll);
   const trackedKeys = new Set(trackedCompanies.map(companyKey));
@@ -84,7 +110,7 @@ export async function runScan(db: PrismaClient): Promise<ScanResult> {
   const knownCategories = new Set(existingRows.map((j) => j.category));
   const isCategoryBaseline = (j: ScannedJob) => !knownCategories.has(j.category);
 
-  const dedupedJobs = [...new Map(allJobs.map((j) => [j.id, j])).values()];
+  const dedupedJobs = [...new Map(scannedJobs.map((j) => [j.id, j])).values()];
   const currentIds = new Set(dedupedJobs.map((j) => j.id));
   const newJobs = dedupedJobs.filter((j) => !existingIds.has(j.id));
   const countedNewJobs = newJobs.filter((j) => !isTracked(j));
@@ -100,9 +126,9 @@ export async function runScan(db: PrismaClient): Promise<ScanResult> {
   thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
   const recentCutoff = thirtyDaysAgo.toISOString().split("T")[0];
 
-  // Soft-delete active jobs no longer returned by any API (skipping companies whose fetch failed)
+  // Soft-delete active jobs no longer returned by any API (skipping companies whose fetch failed or was partial)
   const staleIds = existingRows
-    .filter((j) => j.isActive && !currentIds.has(j.id) && !failedKeys.has(companyKey(j)))
+    .filter((j) => j.isActive && !currentIds.has(j.id) && !failedKeys.has(companyKey(j)) && !partialKeys.has(companyKey(j)))
     .map((j) => j.id);
   if (staleIds.length > 0) {
     await db.job.updateMany({ where: { id: { in: staleIds } }, data: { isActive: false } });
@@ -156,7 +182,7 @@ export async function runScan(db: PrismaClient): Promise<ScanResult> {
   ]);
 
   const newJobCount = isBaseline ? 0 : countedNewJobs.length;
-  const totalJobs = allJobs.filter((j) => !isTracked(j)).length;
+  const totalJobs = scannedJobs.filter((j) => !isTracked(j)).length;
 
   // Record the scan run
   await db.scanRun.create({
@@ -164,7 +190,7 @@ export async function runScan(db: PrismaClient): Promise<ScanResult> {
       isBaseline,
       newJobCount,
       totalJobs,
-      error: failures.length > 0 ? failures.join("; ") : null,
+      error: failures.length + partials.length > 0 ? [...failures, ...partials].join("; ") : null,
     },
   });
 
@@ -180,10 +206,11 @@ export async function runScan(db: PrismaClient): Promise<ScanResult> {
   const updatedCount = isBaseline ? 0 : changedJobs.length;
   if (updatedCount > 0) console.log(`[scan] Updated ${updatedCount} changed jobs.`);
   if (failures.length > 0) console.error(`[scan] ${failures.length} fetch(es) failed; their jobs were left as-is.`);
+  if (partials.length > 0) console.warn(`[scan] ${partials.length} fetch(es) used a fallback source; jobs it didn't list were left active.`);
   console.log(
     `[scan] ${isBaseline ? "Baseline" : "Delta"} scan complete. ` +
     `Total: ${totalJobs} matching jobs. New: ${newJobCount}. Updated: ${updatedCount}.`,
   );
 
-  return { jobs: allJobs, newJobCount, totalJobs, isBaseline, failures, daily };
+  return { jobs: scannedJobs, newJobCount, totalJobs, isBaseline, failures, partials, daily };
 }

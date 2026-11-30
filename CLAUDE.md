@@ -35,6 +35,7 @@ https://jobs.uber.com/en/jobs/300300/
 - **No bot-check circumvention.** If a career site sits behind Cloudflare Turnstile or similar, find the ATS behind it (Greenhouse, Workday, etc.) and use its public API, or tell the user it can't be scanned. Don't drive a real browser past the challenge.
 - **"When was this posted?"** Use the ATS's first-published date (Greenhouse `first_published`), not the career page's JSON-LD `datePosted`, which is often the last-edit date. Give both dates if they differ.
 - Before risky DB work (schema changes, re-scans after scanner changes), copy `prisma/dev.db` to a backup first.
+- **Don't use Crustdata** (asked 2026-11-29). That covers the scanner fallback, the Crustdata MCP and direct API calls, for any purpose: job lookups, people search, posted-date cross-checks. The fallback is switched off by having no `crustdataDomain` on any board.
 
 ## New-machine setup (Windows)
 `prisma/dev.db` and `.env` are **not in git**. Copy them from the old machine, or the job history is lost. A fresh DB makes the first scan a baseline, so nothing gets flagged as new.
@@ -42,7 +43,7 @@ https://jobs.uber.com/en/jobs/300300/
 1. Install Node LTS (`winget install OpenJS.NodeJS.LTS`) and Git. Clone the repo.
 2. Copy from the old machine:
    - `prisma/dev.db`: the live database, about 800 KB. The root `dev.db` is an old 28 KB leftover and isn't needed.
-   - `.env` with `DATABASE_URL="file:./dev.db"` (resolves to `prisma/dev.db`), `ADZUNA_APP_ID` and `ADZUNA_APP_KEY` (used by the Search tab).
+   - `.env` with `DATABASE_URL="file:./dev.db"` (resolves to `prisma/dev.db`), `ADZUNA_APP_ID` and `ADZUNA_APP_KEY` (used by the Search tab), and `CRUSTDATA_API_KEY` (no longer used; see "Don't use Crustdata").
 3. `npm install`
 4. `npx prisma generate`. The client goes to `src/generated/prisma`, which is gitignored, so it must be regenerated.
 5. `npx playwright install chromium`. Uber and Waymo need it.
@@ -55,6 +56,7 @@ https://jobs.uber.com/en/jobs/300300/
   - `index.ts`: `runScan(db)`. Fetches every company concurrently through the `FETCHERS` map (keyed by `Source`), dedupes by job ID, and diffs against the `Job` table to find new, changed and gone jobs. It also writes a `ScanRun` row and calls `recordDailyStats`.
   - `companies.ts`: the `COMPANIES` list. Each entry has slug, label, source and category. Many boards appear twice, once as `so` and once as `cx`. Optional fields:
     - `wdInstance` / `wdBoard` (Workday)
+    - `crustdataDomain` (Workday): enables the Crustdata fallback. Removed from every board on 2026-11-29 at the user's request; don't add it back.
     - `ttDomain` (Teamtailor)
     - `keywords`: replaces the category list (Workday only; PwC uses it)
     - `jdKeywords`: case-sensitive words required in the JD (TikTok only; uses `GNE`)
@@ -62,7 +64,12 @@ https://jobs.uber.com/en/jobs/300300/
   - Fetchers:
     - Standard ATS APIs: `greenhouse.ts`, `ashby.ts`, `lever.ts`, `smartrecruiters.ts`, `workday.ts`, `teamtailor.ts`
     - Custom: `adobe.ts` / `qualtrics.ts` (Phenom), `medallia.ts` (Jibe), `tiktok.ts` (lifeattiktok API; the posted date comes from the job ID), `ebay.ts`, `waymo.ts` (sitemap/JSON-LD)
-    - `uber.ts` calls Uber's API from inside Playwright Chromium to get past Cloudflare
+    - `uber.ts` calls Uber's API from inside Playwright Chromium to get past Cloudflare. One fetch per scan is shared by the `so` and `cx` entries.
+    - `crustdata.ts`: **unused since 2026-11-29** (the user stopped Crustdata). It was the Workday fallback. Since 2026-11-16 Cloudflare answers Node's requests to Workday with HTTP 429 (`cf-mitigated: challenge`), so Visa, Zendesk, Sprinklr, PwC and Verizon now fail every scan and their jobs are left as they are.
+      - When a direct Workday fetch throws, `workday.ts` queries Crustdata's indexed job data (`POST api.crustdata.com/job/search`, Workday-sourced records only) and returns a `PartialFetch`.
+      - `runScan` then adds and updates those jobs but never closes or reopens anything for that board, because Crustdata lags about a day, can miss postings and keeps some closed ones.
+      - The records keep Workday's URL, req ID and posted date, so IDs match the direct fetcher.
+      - Cost is about 0.03 credits per job returned (about 0.6 credits per scan). The 200 trial credits expire 2026-12-01.
     - `glassbox.ts` is unused; Glassbox is scanned through Greenhouse `glassboxltd`
   - `keywords.ts` (S&O include/exclude) and `cx-keywords.ts` (CX). These match a lowercase substring against **title + department**.
   - `location.ts`: parses locations and keeps US jobs only.
@@ -94,7 +101,7 @@ https://jobs.uber.com/en/jobs/300300/
 
 ## Known issues (from the 2026-11-09 analysis; still open as of 2026-11-10)
 1. **A job matching both categories lands in only one tab, at random.** Job IDs (e.g. `gh-${slug}-${id}`) don't include the category, the dedupe keeps the last fetch, and the category is never updated. Fixing this needs a one-time ID migration, or recent jobs will all resurface as new.
-2. **One failed fetch can mark a whole company inactive.** Every fetcher except Adobe catches errors and returns `[]`, which `runScan` reads as "all jobs gone". Transient connection resets did this on 2026-11-09 and the DB had to be restored. The fix: fetchers should throw (as `adobe.ts` does) so `failedKeys` protects their jobs.
+2. **One failed fetch can mark a whole company inactive.** Most fetchers catch errors and return `[]`, which `runScan` reads as "all jobs gone". Transient connection resets did this on 2026-11-09 and the DB had to be restored. Adobe, Workday and Uber now throw, so `failedKeys` protects their jobs. The rest still need the same fix.
 3. **Boards listed under both S&O and CX are downloaded twice per scan.** Verizon alone is about 62 pages per pass. Fetching each board once and testing both keyword lists would also fix #1.
 4. **The "Today" filter uses UTC dates.** `toISOString()` in `api/jobs/route.ts:32` and `JobCard.tsx:19-21` means that after 4pm Pacific, "Today" shows nothing. Use date-fns `format(d, "yyyy-MM-dd")`.
 5. **Changed jobs resurface without the "New" badge.** `firstSeenAt` is reset but `isNew` isn't set.

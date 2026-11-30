@@ -1,4 +1,4 @@
-const CX_INCLUDE = [
+export const CX_INCLUDE = [
   "customer success manager",
   "customer success operations",
   "customer experience",

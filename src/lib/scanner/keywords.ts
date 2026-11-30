@@ -33,7 +33,7 @@ const INCLUDE = [
   "strategy program manager",
 ];
 
-import { matchesCXKeywords } from "./cx-keywords";
+import { CX_INCLUDE, matchesCXKeywords } from "./cx-keywords";
 import type { Category } from "@/types";
 
 const EXCLUDE = ["actimize"];
@@ -58,4 +58,10 @@ export function matchesKeywords(
     return customKeywords.some((kw) => text.includes(normalize(kw)));
   }
   return category === "cx" ? matchesCXKeywords(title, department) : matchesSOKeywords(title, department);
+}
+
+// The phrases matchesKeywords looks for, for sources that narrow by title server-side before matching locally
+export function includeKeywords(category: Category, customKeywords?: string[]): string[] {
+  if (customKeywords) return customKeywords;
+  return category === "cx" ? CX_INCLUDE : INCLUDE;
 }

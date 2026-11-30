@@ -42,21 +42,30 @@ async function fetchAllJobs(): Promise<UberJob[]> {
         ({ Id, Title, AdditionalText, DisplayDate, Remote, Locations }));
       return { status: res.status, jobs };
     }, SEARCH_PATH);
-    if (status !== 200) console.error(`[uber] API HTTP ${status}`);
+    // Throw rather than return an empty list, so runScan records Uber as failed and keeps its jobs active
+    if (status !== 200) throw new Error(`API HTTP ${status}`);
+    if (jobs.length === 0) throw new Error("API returned no jobs");
     return jobs as UberJob[];
   } finally {
     await browser.close();
   }
 }
 
-export async function fetchUber(company: Company): Promise<ScannedJob[]> {
-  let allJobs: UberJob[];
-  try {
-    allJobs = await fetchAllJobs();
-  } catch (err) {
-    console.error("[uber] fetch error:", err);
-    return [];
+// The S&O and CX entries read the same board in one scan; share one browser fetch between them.
+const SHARE_MS = 5 * 60 * 1000;
+let shared: { startedAt: number; jobs: Promise<UberJob[]> } | null = null;
+
+function getAllJobs(): Promise<UberJob[]> {
+  if (!shared || Date.now() - shared.startedAt > SHARE_MS) {
+    const jobs = fetchAllJobs();
+    shared = { startedAt: Date.now(), jobs };
+    jobs.catch(() => { if (shared?.jobs === jobs) shared = null; }); // don't reuse a failed fetch
   }
+  return shared.jobs;
+}
+
+export async function fetchUber(company: Company): Promise<ScannedJob[]> {
+  const allJobs = await getAllJobs();
 
   const usJobs = allJobs.filter((j) => (j.Locations ?? []).some((l) => l.Country === "United States"));
   console.log(`[uber] ${allJobs.length} total, ${usJobs.length} US jobs`);
